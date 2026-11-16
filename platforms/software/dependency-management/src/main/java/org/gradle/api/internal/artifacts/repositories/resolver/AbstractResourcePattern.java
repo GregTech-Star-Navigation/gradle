@@ -67,6 +67,20 @@ abstract class AbstractResourcePattern implements ResourcePattern {
         return pattern;
     }
 
+    @Override
+    public ExternalResourceName toRootPath() {
+        String path = pattern.getPath();
+        int firstToken = path.indexOf('[');
+        int firstVariable = firstToken < 0 ? path.length() : firstToken;
+        // Parentheses only delimit an optional part when they enclose a token, otherwise they are literal characters, for example in the URL of the repository
+        int optionalPart = path.lastIndexOf('(', firstVariable);
+        if (optionalPart >= 0 && path.indexOf(')', optionalPart) > firstVariable) {
+            firstVariable = optionalPart;
+        }
+        String directory = path.substring(0, path.lastIndexOf('/', firstVariable) + 1);
+        return pattern.getRoot().resolve(directory);
+    }
+
     protected String substituteTokens(String pattern, Map<String, String> attributes) {
         return PatternHelper.substituteTokens(pattern, attributes);
     }
