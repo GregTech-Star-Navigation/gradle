@@ -17,6 +17,7 @@
 package org.gradle.internal.file;
 
 import java.io.File;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -46,17 +47,29 @@ public class PathTraversalChecker {
     }
 
     public static boolean isUnsafePathName(String name) {
+        return isUnsafePathName(name, IS_WINDOWS);
+    }
+
+    /**
+     * Visible for testing, so that the Windows rules can be exercised on any OS.
+     */
+    static boolean isUnsafePathName(String name, boolean windows) {
         if (name.isEmpty()) {
             return true;
         }
-        if (IS_WINDOWS && name.contains(":")) {
+        if (windows && name.contains(":")) {
             return true;
         }
         if (name.startsWith("/") || name.startsWith("\\")) {
             return true;
         }
 
-        return containsDirectoryNavigation(name);
+        try {
+            return containsDirectoryNavigation(name, windows);
+        } catch (InvalidPathException e) {
+            // A name the file system cannot represent is never a safe one
+            return true;
+        }
     }
 
     /**
@@ -77,16 +90,21 @@ public class PathTraversalChecker {
         }
     }
 
-    private static boolean containsDirectoryNavigation(String name) {
+    private static boolean containsDirectoryNavigation(String name, boolean windows) {
         List<String> names = buildNamesList(name);
         for (String part : names) {
             if (part.equals("..")) {
                 return true;
             }
-            if (IS_WINDOWS) {
+            if (windows) {
                 // Directories with dots at the end will have them removed by win32 compatibility
                 // We don't know what paths might be directories, so just ban any occurrence of dots at the end
                 if (!part.equals(".") && part.endsWith(".")) {
+                    return true;
+                }
+                // Spaces at the end are removed by win32 compatibility as well.
+                // The JDK path parser currently refuses such names before we get here, this rule does not rely on it.
+                if (part.endsWith(" ")) {
                     return true;
                 }
             }

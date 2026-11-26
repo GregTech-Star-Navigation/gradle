@@ -64,6 +64,45 @@ class PathTraversalCheckerTest extends Specification {
         "foo.\\bar.txt"| "foo\\bar.txt"
         "foo./bar.txt" | "foo/bar.txt"
         "foo..\\bar"   | "..foo\\bar"
+        ".. /foo"      | "..foo/foo"
+        "foo /bar"     | "foo/bar"
+        "foo/bar "     | "foo/bar"
+        "foo\\bar "    | "foo\\bar"
+        "foo?/bar"     | "foo/bar"
+    }
+
+    def "applies the windows rules to path parts ending with a dot or a space"() {
+        expect:
+        isUnsafePathName(unsafePath, true)
+
+        where:
+        unsafePath << [
+            "foo.",
+            "foo./bar.txt",
+            ".. /foo",
+            ".. /.. /init.d/x",
+            "foo /bar",
+            "foo\\ \\bar",
+            "foo/bar ",
+        ]
+    }
+
+    def "accepts names with spaces that are not at the end of a path part on windows"() {
+        expect:
+        !isUnsafePathName(safePath, true)
+
+        where:
+        safePath << [
+            "foo bar",
+            " foo/ bar",
+            "foo bar/baz qux.txt",
+        ]
+    }
+
+    def "considers a name that cannot be parsed as a path unsafe"() {
+        expect:
+        isUnsafePathName("foo\u0000bar")
+        isUnsafePathName("foo/bar\u0000")
     }
 
     def "does not reject safe zip entry names with similar patterns"() {
@@ -97,7 +136,11 @@ class PathTraversalCheckerTest extends Specification {
             "foo...//",
             "foo...\\\\",
             "foo...//bar",
-            "foo...\\\\bar"
+            "foo...\\\\bar",
+            ".. /foo",
+            "foo /bar",
+            "foo/bar ",
+            "foo?/bar",
         ]
     }
 }
