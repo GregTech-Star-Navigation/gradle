@@ -1,0 +1,12 @@
+[package]
+name = "gradle-rs-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gradle-rs-model = { path = "../gradle-rs-model" }
+gradle-rs-jvm = { path = "../gradle-rs-jvm" }
+
+[lib]
+path = "src/lib.rs"
