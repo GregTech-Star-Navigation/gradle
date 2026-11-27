@@ -94,9 +94,16 @@ pub fn compile_java(
         });
     }
 
-    let mut args = vec![OsString::from("-d"), output_dir.as_os_str().to_owned()];
+    let mut args = vec![
+        OsString::from("-d"),
+        normalize_external_path(output_dir).into_os_string(),
+    ];
     if !classpath.is_empty() {
         args.push(OsString::from("-classpath"));
+        let classpath = classpath
+            .iter()
+            .map(|path| normalize_external_path(path).into_os_string())
+            .collect::<Vec<_>>();
         args.push(env::join_paths(classpath).map_err(|error| format!("join classpath: {error}"))?);
     }
     if let Some(release) = release {
@@ -119,7 +126,11 @@ pub fn compile_java(
             args.push(OsString::from(target));
         }
     }
-    args.extend(sources.iter().map(|source| source.as_os_str().to_owned()));
+    args.extend(
+        sources
+            .iter()
+            .map(|source| normalize_external_path(source).into_os_string()),
+    );
     run_os(&jdk.javac, &args)
 }
 
@@ -143,15 +154,15 @@ pub fn create_jar(
     }
     let mut args = vec![
         OsString::from("cf"),
-        output.as_os_str().to_owned(),
+        normalize_external_path(output).into_os_string(),
         OsString::from("-C"),
-        classes_dir.as_os_str().to_owned(),
+        normalize_external_path(classes_dir).into_os_string(),
         OsString::from("."),
     ];
     if resources_dir.is_dir() {
         args.extend([
             OsString::from("-C"),
-            resources_dir.as_os_str().to_owned(),
+            normalize_external_path(resources_dir).into_os_string(),
             OsString::from("."),
         ]);
     }
@@ -167,7 +178,8 @@ pub fn run(program: &Path, args: &[&str]) -> Result<CommandResult, String> {
 }
 
 fn run_os(program: &Path, args: &[OsString]) -> Result<CommandResult, String> {
-    let output: Output = Command::new(program)
+    let program = normalize_external_path(program);
+    let output: Output = Command::new(&program)
         .args(args)
         .output()
         .map_err(|error| format!("execute {}: {error}", program.display()))?;
@@ -176,6 +188,17 @@ fn run_os(program: &Path, args: &[OsString]) -> Result<CommandResult, String> {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
+}
+
+fn normalize_external_path(path: &Path) -> PathBuf {
+    let value = path.as_os_str().to_string_lossy();
+    if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!("\\\\{}", rest));
+    }
+    if let Some(rest) = value.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 fn executable_home(name: &str) -> Option<PathBuf> {
@@ -216,5 +239,21 @@ mod tests {
     #[test]
     fn rejects_missing_version() {
         assert_eq!(parse_java_major("javac unknown"), None);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_for_external_tools() {
+        assert_eq!(
+            normalize_external_path(Path::new(r"\\?\C:\build\classes")),
+            PathBuf::from(r"C:\build\classes")
+        );
+        assert_eq!(
+            normalize_external_path(Path::new(r"\\?\UNC\server\share\build")),
+            PathBuf::from(r"\\server\share\build")
+        );
+        assert_eq!(
+            normalize_external_path(Path::new(r"C:\build\classes")),
+            PathBuf::from(r"C:\build\classes")
+        );
     }
 }
