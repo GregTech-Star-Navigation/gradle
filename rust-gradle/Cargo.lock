@@ -4,23 +4,28 @@ version = 4
 
 [[package]]
 name = "gradle-rs-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "gradle-rs-engine",
 ]
 
 [[package]]
 name = "gradle-rs-engine"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "gradle-rs-jvm",
+ "gradle-rs-maven",
  "gradle-rs-model",
 ]
 
 [[package]]
 name = "gradle-rs-jvm"
-version = "0.1.0"
+version = "0.3.0"
+
+[[package]]
+name = "gradle-rs-maven"
+version = "0.3.0"
 
 [[package]]
 name = "gradle-rs-model"
-version = "0.1.0"
+version = "0.3.0"

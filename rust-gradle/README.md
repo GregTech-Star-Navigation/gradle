@@ -26,8 +26,14 @@ gradle-rs build --dry-run --project-dir path/to/project
 gradle-rs clean --project-dir path/to/project
 ```
 
-The current baseline statically reads `settings.gradle(.kts)` and a restricted Java build declaration. It supports project discovery, the built-in Java task graph, external `javac`/`jar` execution, resources, JAR output, clean, and input/output snapshots.
+The current baseline statically reads `settings.gradle(.kts)` and a restricted Java build declaration. It supports project discovery, the built-in Java task graph, external `javac`/`jar` execution, resources, JAR output, clean, offline Maven dependencies from local repositories, and included-project JAR classpaths.
 
-Implemented: single-project Java builds, basic included projects, `rootProject.name`, `include`, Java plugin detection, source/target compatibility forwarding, JDK version parsing, stable command diagnostics, dry-run task plans.
+Implemented: single-project Java builds, included projects, `rootProject.name`, `include`, Java plugin detection, source/target compatibility forwarding, JDK version parsing, offline Maven coordinates and transitive POM dependencies, project dependency task edges, stable command diagnostics, dry-run task plans, and input/output snapshots.
 
-Not implemented: arbitrary Groovy/Kotlin execution, Maven dependency resolution, incremental/build cache, daemon, parallel scheduling, JVM plugin loading, Tooling API, configuration cache, and full Gradle compatibility.
+The Maven resolver is intentionally offline: use `mavenLocal()` or a local `file`/relative repository URL. Remote repositories, dynamic versions, arbitrary Groovy/Kotlin execution, incremental/build cache, daemon, parallel scheduling, JVM plugin loading, Tooling API, configuration cache, and full Gradle compatibility are not implemented.
+
+To run the smoke fixture, including a real `app -> :api` compile and a generated local Maven helper JAR:
+
+```bash
+bash tests/smoke.sh
+```

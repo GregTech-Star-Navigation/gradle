@@ -1,0 +1,8 @@
+plugins { id 'java' }
+repositories {
+    maven { url = uri('../maven-repo') }
+}
+dependencies {
+    implementation project(':api')
+    implementation 'fixture:helper:1.0'
+}

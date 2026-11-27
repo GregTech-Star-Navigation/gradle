@@ -1,6 +1,9 @@
 use gradle_rs_jvm::{compile_java, create_jar, detect_jdk, JdkInstallation};
+use gradle_rs_maven::{
+    parse_dependencies, parse_project_dependencies, parse_repositories, Coordinate, MavenResolver,
+};
 use gradle_rs_model::{
-    BuildModel, FileSnapshot, ProjectModel, TaskAction, TaskModel, TaskSnapshot,
+    BuildModel, FileSnapshot, ProjectModel, ResolvedDependency, TaskAction, TaskModel, TaskSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,6 +37,13 @@ impl From<String> for BuildError {
 }
 
 pub fn discover_build(project_dir: impl AsRef<Path>) -> Result<BuildModel, BuildError> {
+    discover_build_with_maven_repo(project_dir, None)
+}
+
+pub fn discover_build_with_maven_repo(
+    project_dir: impl AsRef<Path>,
+    maven_repo: Option<&Path>,
+) -> Result<BuildModel, BuildError> {
     let root_dir = fs::canonicalize(project_dir.as_ref()).map_err(|error| {
         BuildError::new(format!(
             "project directory {}: {error}",
@@ -45,7 +55,7 @@ pub fn discover_build(project_dir: impl AsRef<Path>) -> Result<BuildModel, Build
         .map_err(|error| BuildError::new(format!("read {}: {error}", settings.display())))?;
     let settings_model = parse_settings(&settings_text, &settings)?;
 
-    let root_name = settings_model.root_name.unwrap_or_else(|| {
+    let root_name = settings_model.root_name.clone().unwrap_or_else(|| {
         root_dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -56,16 +66,16 @@ pub fn discover_build(project_dir: impl AsRef<Path>) -> Result<BuildModel, Build
     let root_script = find_build_script(&root_dir)?;
     let root_config = root_script
         .as_ref()
-        .map(|path| parse_build_script(path))
+        .map(|path| parse_build_script(path, maven_repo))
         .transpose()?;
     let mut root = ProjectModel::new(":".to_owned(), root_name, root_dir.clone());
-    apply_build_config(&mut root, root_config.as_ref());
+    apply_build_config(&mut root, root_config.as_ref())?;
     install_builtin_tasks(&mut root, &settings_model.includes);
     projects.insert(":".to_owned(), root);
 
     for include in settings_model.includes {
-        let path = format!(":{include}");
-        let dir = root_dir.join(include.replace(':', "/"));
+        let path = normalize_project_path(&include);
+        let dir = root_dir.join(project_dir_from_path(&path));
         if !dir.is_dir() {
             return Err(BuildError::new(format!(
                 "included project {path} directory does not exist: {}",
@@ -75,7 +85,7 @@ pub fn discover_build(project_dir: impl AsRef<Path>) -> Result<BuildModel, Build
         let script = find_build_script(&dir)?;
         let config = script
             .as_ref()
-            .map(|file| parse_build_script(file))
+            .map(|file| parse_build_script(file, maven_repo))
             .transpose()?;
         let name = dir
             .file_name()
@@ -83,7 +93,7 @@ pub fn discover_build(project_dir: impl AsRef<Path>) -> Result<BuildModel, Build
             .unwrap_or("project")
             .to_owned();
         let mut project = ProjectModel::new(path.clone(), name, dir);
-        apply_build_config(&mut project, config.as_ref());
+        apply_build_config(&mut project, config.as_ref())?;
         install_builtin_tasks(&mut project, &[]);
         projects.insert(path, project);
     }
@@ -157,7 +167,12 @@ pub fn execute(
         if matches!(task.action, TaskAction::CompileJava | TaskAction::Jar) && jdk.is_none() {
             jdk = Some(detect_jdk(None).map_err(BuildError::new)?);
         }
-        let snapshot = execute_task(project, task, jdk.as_ref())?;
+        let classpath = if task.action == TaskAction::CompileJava {
+            classpath_for_project(build, &project_path)?
+        } else {
+            Vec::new()
+        };
+        let snapshot = execute_task(project, task, jdk.as_ref(), &classpath)?;
         report.snapshots.push(snapshot);
     }
     Ok(report)
@@ -186,6 +201,9 @@ struct BuildConfig {
     java_plugin: bool,
     source_compatibility: Option<String>,
     target_compatibility: Option<String>,
+    repositories: Vec<PathBuf>,
+    dependencies: Vec<Coordinate>,
+    project_dependencies: Vec<String>,
 }
 
 fn find_settings(root_dir: &Path) -> Result<PathBuf, BuildError> {
@@ -226,8 +244,8 @@ fn parse_settings(text: &str, file: &Path) -> Result<SettingsModel, BuildError> 
                 return Err(unsupported(file, line_number + 1, line));
             }
             for value in values {
-                let value = value.trim_start_matches(':').replace(':', "/");
-                if !value.is_empty() {
+                let value = normalize_project_path(&value);
+                if value != ":" {
                     model.includes.push(value);
                 }
             }
@@ -243,10 +261,21 @@ fn parse_settings(text: &str, file: &Path) -> Result<SettingsModel, BuildError> 
     Ok(model)
 }
 
-fn parse_build_script(file: &Path) -> Result<BuildConfig, BuildError> {
+fn parse_build_script(file: &Path, maven_repo: Option<&Path>) -> Result<BuildConfig, BuildError> {
     let text = fs::read_to_string(file)
         .map_err(|error| BuildError::new(format!("read {}: {error}", file.display())))?;
-    let mut config = BuildConfig::default();
+    let project_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let repositories = parse_repositories(&text, project_dir, maven_repo)
+        .map_err(|error| BuildError::new(format!("{}: {}", file.display(), error)))?;
+    let dependencies = parse_dependencies(&text)
+        .map_err(|error| BuildError::new(format!("{}: {}", file.display(), error)))?;
+    let project_dependencies = parse_project_dependencies(&text);
+    let mut config = BuildConfig {
+        repositories,
+        dependencies,
+        project_dependencies,
+        ..BuildConfig::default()
+    };
     for (line_number, raw_line) in text.lines().enumerate() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
@@ -297,7 +326,9 @@ fn parse_build_script(file: &Path) -> Result<BuildConfig, BuildError> {
             || line.starts_with("dependencies")
             || line.starts_with("implementation")
             || line.starts_with("api ")
+            || line.starts_with("api(")
             || line.starts_with("testImplementation")
+            || line.starts_with("mavenLocal")
             || line.starts_with("mavenCentral")
             || line.starts_with("maven {")
             || line.starts_with("url ")
@@ -313,25 +344,50 @@ fn parse_build_script(file: &Path) -> Result<BuildConfig, BuildError> {
         {
             continue;
         }
-        if line.starts_with("tasks.") || line.starts_with("task ") || line.starts_with("project(") {
-            return Err(unsupported(file, line_number + 1, line));
-        }
         return Err(unsupported(file, line_number + 1, line));
     }
     Ok(config)
 }
 
-fn apply_build_config(project: &mut ProjectModel, config: Option<&BuildConfig>) {
+fn apply_build_config(
+    project: &mut ProjectModel,
+    config: Option<&BuildConfig>,
+) -> Result<(), BuildError> {
     if let Some(config) = config {
         project.java_plugin = config.java_plugin;
         project.source_compatibility = config.source_compatibility.clone();
         project.target_compatibility = config.target_compatibility.clone();
+        project.project_dependencies = config
+            .project_dependencies
+            .iter()
+            .map(|path| normalize_project_path(path))
+            .collect();
+        if !config.dependencies.is_empty() {
+            project.dependencies = MavenResolver::new(config.repositories.clone())
+                .resolve(&config.dependencies)
+                .map_err(|error| BuildError::new(error.to_string()))?
+                .into_iter()
+                .map(|dependency| ResolvedDependency {
+                    coordinate: dependency.coordinate.to_string(),
+                    jar_path: dependency.jar_path,
+                    jar_size: dependency.jar_size,
+                    jar_modified: dependency.jar_modified,
+                })
+                .collect();
+        }
     }
+    Ok(())
 }
 
 fn install_builtin_tasks(project: &mut ProjectModel, includes: &[String]) {
     project.add_task(TaskModel::new("clean", TaskAction::Clean));
-    project.add_task(TaskModel::new("compileJava", TaskAction::CompileJava));
+    let mut compile_java = TaskModel::new("compileJava", TaskAction::CompileJava);
+    for dependency in &project.project_dependencies {
+        compile_java
+            .dependencies
+            .push(format!("{}:jar", normalize_project_path(dependency)));
+    }
+    project.add_task(compile_java);
     project.add_task(TaskModel::new(
         "processResources",
         TaskAction::ProcessResources,
@@ -343,7 +399,7 @@ fn install_builtin_tasks(project: &mut ProjectModel, includes: &[String]) {
     project.add_task(TaskModel::new("jar", TaskAction::Jar).depends_on(&["classes"]));
     let mut build = TaskModel::new("build", TaskAction::Noop).depends_on(&["jar"]);
     for include in includes {
-        let path = format!(":{include}:build");
+        let path = format!("{}:build", normalize_project_path(include));
         build.dependencies.push(path);
     }
     project.add_task(build);
@@ -416,10 +472,73 @@ fn task_path(project: &str, task: &str) -> String {
     }
 }
 
+fn normalize_project_path(path: &str) -> String {
+    let path = path.trim();
+    if path.is_empty() || path == ":" {
+        ":".to_owned()
+    } else if path.starts_with(':') {
+        path.to_owned()
+    } else {
+        format!(":{path}")
+    }
+}
+
+fn project_dir_from_path(path: &str) -> PathBuf {
+    normalize_project_path(path)
+        .trim_start_matches(':')
+        .replace(':', "/")
+        .into()
+}
+
+fn classpath_for_project(
+    build: &BuildModel,
+    project_path: &str,
+) -> Result<Vec<PathBuf>, BuildError> {
+    let mut paths = Vec::new();
+    let mut visited = BTreeSet::new();
+    collect_project_classpath(build, project_path, &mut visited, &mut paths)?;
+    Ok(paths)
+}
+
+fn collect_project_classpath(
+    build: &BuildModel,
+    project_path: &str,
+    visited: &mut BTreeSet<String>,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), BuildError> {
+    let project_path = normalize_project_path(project_path);
+    if !visited.insert(project_path.clone()) {
+        return Ok(());
+    }
+    let project = build
+        .project(&project_path)
+        .ok_or_else(|| BuildError::new(format!("unknown project dependency {project_path}")))?;
+    for dependency in &project.dependencies {
+        if !paths.contains(&dependency.jar_path) {
+            paths.push(dependency.jar_path.clone());
+        }
+    }
+    for dependency in &project.project_dependencies {
+        collect_project_classpath(build, dependency, visited, paths)?;
+        let dependency_project = build
+            .project(&normalize_project_path(dependency))
+            .ok_or_else(|| BuildError::new(format!("unknown project dependency {dependency}")))?;
+        let jar = dependency_project
+            .dir
+            .join("build/libs")
+            .join(format!("{}.jar", dependency_project.name));
+        if !paths.contains(&jar) {
+            paths.push(jar);
+        }
+    }
+    Ok(())
+}
+
 fn execute_task(
     project: &ProjectModel,
     task: &TaskModel,
     jdk: Option<&JdkInstallation>,
+    classpath: &[PathBuf],
 ) -> Result<TaskSnapshot, BuildError> {
     let build_dir = project.dir.join("build");
     let mut inputs = Vec::new();
@@ -439,6 +558,7 @@ fn execute_task(
                 .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("java"))
                 .collect::<Vec<_>>();
             inputs = snapshots(&sources)?;
+            inputs.extend(snapshots(classpath)?);
             let output_dir = build_dir.join("classes/java/main");
             let jdk =
                 jdk.ok_or_else(|| BuildError::new("Java toolchain required for compileJava"))?;
@@ -446,7 +566,7 @@ fn execute_task(
                 jdk,
                 &sources,
                 &output_dir,
-                &[],
+                classpath,
                 None,
                 project.source_compatibility.as_deref(),
                 project.target_compatibility.as_deref(),

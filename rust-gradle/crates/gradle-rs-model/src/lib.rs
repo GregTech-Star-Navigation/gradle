@@ -27,7 +27,17 @@ pub struct ProjectModel {
     pub java_plugin: bool,
     pub source_compatibility: Option<String>,
     pub target_compatibility: Option<String>,
+    pub dependencies: Vec<ResolvedDependency>,
+    pub project_dependencies: Vec<String>,
     pub tasks: BTreeMap<String, TaskModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDependency {
+    pub coordinate: String,
+    pub jar_path: PathBuf,
+    pub jar_size: u64,
+    pub jar_modified: Option<SystemTime>,
 }
 
 impl ProjectModel {
@@ -39,6 +49,8 @@ impl ProjectModel {
             java_plugin: false,
             source_compatibility: None,
             target_compatibility: None,
+            dependencies: Vec::new(),
+            project_dependencies: Vec::new(),
             tasks: BTreeMap::new(),
         }
     }
