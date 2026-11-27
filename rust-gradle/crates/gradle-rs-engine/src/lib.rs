@@ -367,11 +367,14 @@ fn apply_build_config(
                 .resolve(&config.dependencies)
                 .map_err(|error| BuildError::new(error.to_string()))?
                 .into_iter()
-                .map(|dependency| ResolvedDependency {
-                    coordinate: dependency.coordinate.to_string(),
-                    jar_path: dependency.jar_path,
-                    jar_size: dependency.jar_size,
-                    jar_modified: dependency.jar_modified,
+                .filter_map(|dependency| {
+                    let jar_path = dependency.jar_path?;
+                    Some(ResolvedDependency {
+                        coordinate: dependency.coordinate.to_string(),
+                        jar_path,
+                        jar_size: dependency.jar_size,
+                        jar_modified: dependency.jar_modified,
+                    })
                 })
                 .collect();
         }

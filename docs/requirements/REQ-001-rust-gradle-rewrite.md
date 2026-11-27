@@ -5,7 +5,7 @@
 - 目标仓库：`GregTech-Star-Navigation/gradle`
 - 上游仓库：`gradle/gradle`
 - 实现基线：上游标签 `v9.9.3`，提交 `0dd6ee0b627383856db81ba6635c3fc6718160ce`
-- 当前状态：阶段 0/1 Windows Java 构建基线已完成；高级兼容能力未完成
+- 当前状态：阶段 0/1 Windows Java 构建基线与阶段 1.5 的离线 Maven 本地依赖子集已完成；网络下载、checksum 与高级兼容能力未完成
 
 ## 1. 要做什么
 
@@ -150,8 +150,8 @@ Groovy DSL 与 Kotlin DSL 的完整语义依赖 JVM 语言运行时、Gradle 类
 | 3 | `cargo fmt --manifest-path rust-gradle/Cargo.toml --all -- --check && cargo test --manifest-path rust-gradle/Cargo.toml --workspace -- --test-threads=1` | 格式检查通过；CLI 3、engine 4、JVM 3、model 2，共 12 个单元测试通过，doc tests 全部通过 | 2026-11-28 | Windows 已完成，跨平台未验证 |
 | 4 | `bash rust-gradle/tests/smoke.sh` | 输出 `:compileJava`、`:processResources`、`:classes`、`:jar`、`:build`、`:clean`；`gradle-rs smoke: ok`；生成 Java class 与含资源 JAR | 2026-11-28 | Windows/JDK 25 已完成 |
 | 5 | PowerShell JDK 矩阵：JDK 8/17/21/25 各执行 `gradle-rs build` | `javac 1.8.0_504`、`17.0.20.1`、`21.0.12.1`、`25.0.4.1` 均输出 `RESULT=ok`；每组 JAR 含 `demo/Hello.class`、`message.txt` | 2026-11-28 | Windows 已完成，跨平台未验证 |
-| 6 | 阶段 1 基线检查 | 当前仅支持外部 JDK 与基础 Java 任务；Maven 坐标解析、依赖下载和离线缓存尚未实现 | 2026-11-28 | 未完成 |
-| 7 | 多项目 dry-run fixture | `:child:compileJava` 可执行；include 任务图包含 root 与 child 的编译、资源、classes、jar、build 顺序 | 2026-11-28 | 基础路径已完成，项目间 artifact 依赖未完成 |
+| 6 | `CARGO_TARGET_DIR=D:/dev/target/regradle-maven-deps-final2 cargo test --manifest-path rust-gradle/Cargo.toml --workspace` | CLI 3、engine 4、JVM 3、Maven 8、model 2 个单元测试通过，doc tests 全部通过；离线 Maven 坐标、POM 继承、BOM、传递依赖和非编译依赖过滤已验证，网络下载与 checksum 未实现 | 2026-11-28 | Windows 已完成离线子集，网络下载/checksum 未完成 |
+| 7 | `CARGO_TARGET_DIR=D:/dev/target/regradle-maven-deps-smoke-final bash rust-gradle/tests/smoke.sh` | 输出 root 与 `:api`/`:app` 的编译、资源、classes、jar、build 顺序，并生成 `app -> :api` 项目 JAR classpath 与本地 Maven helper JAR；最终输出 `gradle-rs smoke: ok` | 2026-11-28 | Windows/JDK 25 已完成基础多项目 artifact 依赖 |
 | 8 | Groovy/Kotlin DSL fixture | 当前只做受限静态声明解析；尚未完成与 Gradle 9.9.3 的两种 DSL 行为等价验证 | 2026-11-28 | 未完成 |
 | 9 | 插件/API fixture | 当前没有 JVM 插件桥或稳定 Rust 原生插件 API；动态 DSL 会返回带文件行号的 unsupported 诊断 | 2026-11-28 | 未完成 |
 | 10 | 阶段清单核对 | 输入/输出快照已记录；增量、并行、Daemon、Build Cache、Configuration Cache、Wrapper、Composite Build、测试/发布仍待实现 | 2026-11-28 | 部分完成 |
