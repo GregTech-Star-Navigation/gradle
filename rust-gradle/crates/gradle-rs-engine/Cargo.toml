@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 gradle-rs-model = { path = "../gradle-rs-model" }
 gradle-rs-jvm = { path = "../gradle-rs-jvm" }
+gradle-rs-maven = { path = "../gradle-rs-maven" }
 
 [lib]
 path = "src/lib.rs"

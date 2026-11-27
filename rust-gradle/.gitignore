@@ -1,2 +1,4 @@
 /target/
 /tests/fixtures/**/build/
+/tests/fixtures/**/maven-repo/**/*.jar
+/tests/fixtures/**/helper-classes/
