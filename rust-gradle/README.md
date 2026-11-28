@@ -30,7 +30,9 @@ The current baseline statically reads `settings.gradle(.kts)` and a restricted J
 
 Implemented: single-project Java builds, included projects, `rootProject.name`, `include`, Java plugin detection, source/target compatibility forwarding, JDK version parsing, offline Maven coordinates and transitive POM dependencies, project dependency task edges, stable command diagnostics, dry-run task plans, and input/output snapshots.
 
-The Maven resolver is intentionally offline: use `mavenLocal()` or a local `file`/relative repository URL. Remote repositories, dynamic versions, arbitrary Groovy/Kotlin execution, incremental/build cache, daemon, parallel scheduling, JVM plugin loading, Tooling API, configuration cache, and full Gradle compatibility are not implemented.
+The Maven resolver works with `mavenLocal()` and local `file` or relative repository URLs. It searches for POMs in declaration order and loads each JAR from the repository that supplied its POM. A neighboring `.pom.sha256` or `.jar.sha256` can verify the local file at resolution time. The sidecar must be a regular file containing one 64-digit hexadecimal digest, with optional surrounding whitespace. A missing sidecar is accepted. An invalid, unreadable, or mismatched sidecar stops resolution.
+
+Run `cargo fetch --locked` once to cache the Rust dependencies before a fully offline build or test. Remote repositories, dynamic versions, arbitrary Groovy/Kotlin execution, incremental/build cache, daemon, parallel scheduling, JVM plugin loading, Tooling API, configuration cache, and full Gradle compatibility are not implemented.
 
 To run the smoke fixture, including a real `app -> :api` compile and a generated local Maven helper JAR:
 

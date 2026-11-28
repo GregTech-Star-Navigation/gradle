@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 - 2026-11-28
+
+- Verify local Maven POM and JAR artifacts with optional `.sha256` sidecars.
+- Preserve repository declaration offsets when DSL comments contain multibyte text.
+
 ## 0.3.1 - 2026-11-28
 
 - Fix offline Maven POM inheritance, BOM metadata, and non-compile dependency filtering.

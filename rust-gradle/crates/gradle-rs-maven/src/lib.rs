@@ -1,7 +1,9 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -28,12 +30,9 @@ impl Coordinate {
     }
 
     fn validate(&self) -> Result<(), MavenError> {
-        if self.group.trim().is_empty()
-            || self.artifact.trim().is_empty()
-            || self.version.trim().is_empty()
-            || self.group.contains('/')
-            || self.artifact.contains('/')
-            || self.version.contains('/')
+        if !self.group.split('.').all(is_maven_path_segment)
+            || !is_maven_path_segment(&self.artifact)
+            || !is_maven_path_segment(&self.version)
             || self.group.contains("${")
             || self.artifact.contains("${")
             || self.version.contains("${")
@@ -60,6 +59,13 @@ impl Coordinate {
     pub fn pom_name(&self) -> String {
         format!("{}-{}.pom", self.artifact, self.version)
     }
+}
+
+fn is_maven_path_segment(value: &str) -> bool {
+    !value.trim().is_empty()
+        && !value.ends_with(['.', ' '])
+        && !value.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !value.bytes().any(|byte| byte < b' ')
 }
 
 impl fmt::Display for Coordinate {
@@ -132,12 +138,10 @@ pub fn parse_repositories(
     project_dir: &Path,
     fallback: Option<&Path>,
 ) -> Result<Vec<PathBuf>, MavenError> {
+    let declarations = strip_script(script, true);
     let script = strip_comments(script);
     let mut repositories = Vec::new();
-    let mut found_declaration = false;
-    let mut offset = 0;
-    while let Some(index) = script[offset..].find("mavenLocal()") {
-        found_declaration = true;
+    for (start, _) in declarations.match_indices("mavenLocal()") {
         let path = fallback
             .map(Path::to_path_buf)
             .or_else(default_repository)
@@ -146,39 +150,49 @@ pub fn parse_repositories(
                     "mavenLocal() requires GRADLE_RS_MAVEN_REPO, MAVEN_LOCAL_REPOSITORY, HOME, or USERPROFILE",
                 )
             })?;
-        repositories.push(path);
-        offset += index + "mavenLocal()".len();
+        repositories.push((start, path));
     }
 
-    offset = 0;
-    while let Some(index) = script[offset..].find("maven {") {
-        found_declaration = true;
+    let mut offset = 0;
+    while let Some(index) = declarations[offset..].find("maven {") {
         let start = offset + index;
-        let end = script[start..]
+        let end = declarations[start..]
             .find('}')
             .map(|value| start + value)
             .unwrap_or(script.len());
-        let block = &script[start..end];
-        let url = quoted_after(block, "url")?.ok_or_else(|| {
-            MavenError::new("maven repository requires a static url = uri(\"...\")")
-        })?;
-        repositories.push(repository_path(&url, project_dir)?);
-        offset = end.saturating_add(1);
+        let url = declarations[start..end]
+            .find("url")
+            .and_then(|index| {
+                quoted_values(&script[start + index..end])
+                    .into_iter()
+                    .next()
+            })
+            .ok_or_else(|| {
+                MavenError::new("maven repository requires a static url = uri(\"...\")")
+            })?;
+        repositories.push((start, repository_path(&url, project_dir)?));
+        offset = (end + 1).min(script.len());
     }
 
-    if script.contains("mavenCentral") || script.contains("google()") {
+    if declarations.contains("mavenCentral") || declarations.contains("google()") {
         return Err(MavenError::new(
             "remote Maven repositories are not supported in strict offline mode; use mavenLocal() or a local file URL",
         ));
     }
-    if !found_declaration {
-        if let Some(path) = fallback.map(Path::to_path_buf).or_else(default_repository) {
-            repositories.push(path);
-        }
+    if repositories.is_empty() {
+        return Ok(fallback
+            .map(Path::to_path_buf)
+            .or_else(default_repository)
+            .into_iter()
+            .collect());
     }
-    repositories.sort();
-    repositories.dedup();
-    Ok(repositories)
+    repositories.sort_unstable_by_key(|(position, _)| *position);
+    let mut seen = BTreeSet::new();
+    Ok(repositories
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| seen.insert(path.clone()))
+        .collect())
 }
 
 pub fn parse_dependencies(script: &str) -> Result<Vec<Coordinate>, MavenError> {
@@ -224,6 +238,21 @@ pub fn parse_project_dependencies(script: &str) -> Vec<String> {
 
 /// Remove Groovy/Kotlin comments while preserving quoted strings and line numbers.
 pub fn strip_comments(text: &str) -> String {
+    strip_script(text, false)
+}
+
+fn strip_script(text: &str, mask_strings: bool) -> String {
+    // Match byte offsets in the comment-stripped form, including multibyte strings.
+    let push_quoted = |output: &mut String, character: char| {
+        if mask_strings {
+            output.extend(std::iter::repeat_n('_', character.len_utf8()));
+        } else {
+            output.push(character);
+        }
+    };
+    let push_comment = |output: &mut String, character: char| {
+        output.extend(std::iter::repeat_n(' ', character.len_utf8()));
+    };
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut quote = None;
@@ -238,7 +267,7 @@ pub fn strip_comments(text: &str) -> String {
             } else if current == '\r' {
                 output.push('\r');
             } else {
-                output.push(' ');
+                push_comment(&mut output, current);
             }
             continue;
         }
@@ -248,20 +277,18 @@ pub fn strip_comments(text: &str) -> String {
                 output.push(' ');
                 output.push(' ');
                 block_comment = false;
+            } else if current == '\n' || current == '\r' {
+                output.push(current);
             } else {
-                output.push(if current == '\n' || current == '\r' {
-                    current
-                } else {
-                    ' '
-                });
+                push_comment(&mut output, current);
             }
             continue;
         }
         if let Some(expected) = quote {
-            output.push(current);
+            push_quoted(&mut output, current);
             if current == '\\' {
                 if let Some(escaped) = chars.next() {
-                    output.push(escaped);
+                    push_quoted(&mut output, escaped);
                 }
             } else if current == expected {
                 quote = None;
@@ -283,7 +310,7 @@ pub fn strip_comments(text: &str) -> String {
             }
             ('\'', _) | ('"', _) => {
                 quote = Some(current);
-                output.push(current);
+                push_quoted(&mut output, current);
             }
             _ => output.push(current),
         }
@@ -347,13 +374,25 @@ impl MavenResolver {
         let (jar_path, jar_size, jar_modified) = if is_pom {
             (None, 0, None)
         } else {
-            let jar_path = self.find_jar(coordinate)?;
+            let jar_path = pom_path.with_file_name(coordinate.jar_name());
             let metadata = fs::metadata(&jar_path).map_err(|error| {
+                let reason = if error.kind() == io::ErrorKind::NotFound {
+                    "missing JAR"
+                } else {
+                    "cannot stat JAR"
+                };
                 MavenError::new(format!(
-                    "stat Maven artifact {}: {error}",
+                    "offline Maven artifact {coordinate}: {reason} {}: {error}",
                     jar_path.display()
                 ))
             })?;
+            if !metadata.is_file() {
+                return Err(MavenError::new(format!(
+                    "offline Maven artifact {coordinate} JAR {} is not a regular file",
+                    jar_path.display()
+                )));
+            }
+            verify_sha256(&jar_path, coordinate, || fs::File::open(&jar_path))?;
             (Some(jar_path), metadata.len(), metadata.modified().ok())
         };
         resolved.insert(
@@ -385,10 +424,20 @@ impl MavenResolver {
             )));
         }
         let pom_path = self.find_pom(coordinate)?;
-        let text = fs::read_to_string(&pom_path).map_err(|error| {
-            MavenError::new(format!("read Maven POM {}: {error}", pom_path.display()))
+        let bytes = fs::read(&pom_path).map_err(|error| {
+            MavenError::new(format!(
+                "read Maven POM {coordinate} {}: {error}",
+                pom_path.display()
+            ))
         })?;
-        let raw = parse_pom(&text)?;
+        verify_sha256(&pom_path, coordinate, || Ok(bytes.as_slice()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            MavenError::new(format!(
+                "decode Maven POM {coordinate} {}: {error}",
+                pom_path.display()
+            ))
+        })?;
+        let raw = parse_pom(text)?;
 
         let mut seed_properties = raw.properties.clone();
         seed_properties.insert("project.groupId".to_owned(), coordinate.group.clone());
@@ -545,14 +594,29 @@ impl MavenResolver {
     }
 
     fn find_pom(&self, coordinate: &Coordinate) -> Result<PathBuf, MavenError> {
+        coordinate.validate()?;
         let mut searched = Vec::new();
         for repository in &self.repositories {
             let directory = repository.join(coordinate.relative_path());
             let pom = directory.join(coordinate.pom_name());
-            if pom.is_file() {
-                return Ok(pom);
+            match fs::metadata(&pom) {
+                Ok(metadata) if metadata.is_file() => return Ok(pom),
+                Ok(_) => {
+                    return Err(MavenError::new(format!(
+                        "offline Maven POM {coordinate} at {} is not a regular file",
+                        pom.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    searched.push(directory.display().to_string());
+                }
+                Err(error) => {
+                    return Err(MavenError::new(format!(
+                        "cannot stat Maven POM {coordinate} at {}: {error}",
+                        pom.display()
+                    )));
+                }
             }
-            searched.push(directory.display().to_string());
         }
         let searched = if searched.is_empty() {
             "no local Maven repositories configured".to_owned()
@@ -563,25 +627,78 @@ impl MavenResolver {
             "offline Maven POM {coordinate} is missing (searched {searched})"
         )))
     }
+}
 
-    fn find_jar(&self, coordinate: &Coordinate) -> Result<PathBuf, MavenError> {
-        let mut searched = Vec::new();
-        for repository in &self.repositories {
-            let directory = repository.join(coordinate.relative_path());
-            let jar = directory.join(coordinate.jar_name());
-            if jar.is_file() {
-                return Ok(jar);
-            }
-            searched.push(directory.display().to_string());
-        }
-        let searched = if searched.is_empty() {
-            "no local Maven repositories configured".to_owned()
-        } else {
-            searched.join(", ")
+fn verify_sha256<R: Read>(
+    artifact: &Path,
+    coordinate: &Coordinate,
+    open: impl FnOnce() -> io::Result<R>,
+) -> Result<(), MavenError> {
+    let sidecar = artifact.with_added_extension("sha256");
+    let fail = |reason: &str| {
+        MavenError::new(format!(
+            "Maven SHA-256 verification failed for {coordinate} at {} ({}): {reason}",
+            artifact.display(),
+            sidecar.display()
+        ))
+    };
+    match fs::symlink_metadata(&sidecar) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(fail("checksum sidecar is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(&format!("cannot inspect checksum sidecar: {error}"))),
+    }
+    let expected = fs::File::open(&sidecar)
+        .and_then(read_sha256_digest)
+        .map_err(|error| fail(&format!("cannot read checksum sidecar: {error}")))?
+        .ok_or_else(|| fail("malformed checksum: expected one 64-digit ASCII hex digest"))?;
+    let mut reader = open().map_err(|error| fail(&format!("cannot open artifact: {error}")))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher)
+        .map_err(|error| fail(&format!("cannot read artifact: {error}")))?;
+    let actual = format!("{:x}", hasher.finalize());
+    if !expected.eq_ignore_ascii_case(actual.as_bytes()) {
+        return Err(fail(&format!(
+            "checksum mismatch: expected {}, got {actual}",
+            String::from_utf8_lossy(&expected)
+        )));
+    }
+    Ok(())
+}
+
+fn read_sha256_digest(mut file: fs::File) -> io::Result<Option<[u8; 64]>> {
+    let mut digest = [0; 64];
+    let mut digits = 0;
+    let mut buffer = [0; 4096];
+    let mut pending = 0;
+    loop {
+        let count = match file.read(&mut buffer[pending..]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
         };
-        Err(MavenError::new(format!(
-            "offline Maven artifact {coordinate} is missing JAR (searched {searched})"
-        )))
+        if count == 0 {
+            return Ok((pending == 0 && digits == digest.len()).then_some(digest));
+        }
+        let end = pending + count;
+        // Retain an incomplete UTF-8 character for the next read.
+        let text = match std::str::from_utf8(&buffer[..end]) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..error.valid_up_to()]).unwrap()
+            }
+            Err(_) => return Ok(None),
+        };
+        for character in text.chars() {
+            if character.is_ascii_hexdigit() && digits < digest.len() {
+                digest[digits] = character as u8;
+                digits += 1;
+            } else if !character.is_whitespace() || (digits != 0 && digits != digest.len()) {
+                return Ok(None);
+            }
+        }
+        let consumed = text.len();
+        buffer.copy_within(consumed..end, 0);
+        pending = end - consumed;
     }
 }
 
@@ -1115,13 +1232,6 @@ fn xml_local_name(value: &str) -> String {
         .to_owned()
 }
 
-fn quoted_after(text: &str, key: &str) -> Result<Option<String>, MavenError> {
-    let Some(index) = text.find(key) else {
-        return Ok(None);
-    };
-    Ok(quoted_values(&text[index..]).into_iter().next())
-}
-
 fn quoted_values(text: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut quote = None;
@@ -1203,6 +1313,239 @@ mod tests {
         if jar {
             fs::write(directory.join(coordinate.jar_name()), b"jar").unwrap();
         }
+    }
+
+    fn assert_checksum_error(
+        result: Result<Vec<ResolvedArtifact>, MavenError>,
+        coordinate: &Coordinate,
+        artifact: &Path,
+        reason: &str,
+    ) {
+        let error = result.unwrap_err().message;
+        assert!(
+            error.contains(&format!(
+                "Maven SHA-256 verification failed for {coordinate} at {} (",
+                artifact.display()
+            )),
+            "{error}"
+        );
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn verifies_local_checksums_without_trying_another_repository() {
+        const POM: &str = "<project><groupId>fixture</groupId><artifactId>checksum</artifactId><version>1</version></project>";
+        // Reference digests computed independently with sha256sum.
+        const POM_SHA256: &str = "91da099350e1aa87eba65b6b01123bf8fe8d78b05f450a801edf092c950a5840";
+        const JAR_SHA256: &str = "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430";
+        let (root, repo) = temp_repo();
+        let fallback = root.join("fallback");
+        let coordinate = parse_coordinate("fixture:checksum:1").unwrap();
+        for repository in [&repo, &fallback] {
+            write_pom(repository, "fixture:checksum:1", POM, true);
+        }
+        let directory = repo.join(coordinate.relative_path());
+        let pom = directory.join(coordinate.pom_name());
+        let jar = directory.join(coordinate.jar_name());
+        let pom_checksum = pom.with_extension("pom.sha256");
+        let jar_checksum = jar.with_extension("jar.sha256");
+        let resolver = MavenResolver::new(vec![repo, fallback]);
+        let resolve = || resolver.resolve(std::slice::from_ref(&coordinate));
+
+        fs::write(jar.with_extension("sha256"), "wrong sidecar name").unwrap();
+        let artifact = resolve().unwrap().remove(0);
+        assert_eq!(artifact.pom_path, pom);
+        assert_eq!(artifact.jar_path.as_deref(), Some(jar.as_path()));
+
+        let mut jar_bytes = vec![b'a'; 65_537];
+        fs::write(&jar, &jar_bytes).unwrap();
+        fs::write(&pom_checksum, POM_SHA256).unwrap();
+        let padding = " ".repeat(4095);
+        fs::write(
+            &jar_checksum,
+            format!(
+                "{padding}\u{a0}\t{}\r\n{padding}",
+                JAR_SHA256.to_ascii_uppercase()
+            ),
+        )
+        .unwrap();
+        assert_eq!(resolve().unwrap()[0].jar_size, 65_537);
+
+        for invalid in [
+            Vec::new(),
+            vec![b'0'; 63],
+            vec![b'0'; 65],
+            vec![b'g'; 64],
+            [JAR_SHA256.as_bytes(), &[0xc2]].concat(),
+            vec![0xff; 64],
+            format!("{JAR_SHA256} *checksum-1.jar").into_bytes(),
+            format!("{JAR_SHA256}\n{JAR_SHA256}").into_bytes(),
+        ] {
+            fs::write(&jar_checksum, invalid).unwrap();
+            assert_checksum_error(resolve(), &coordinate, &jar, "malformed checksum");
+        }
+        fs::write(&jar_checksum, JAR_SHA256).unwrap();
+        jar_bytes[65_536] = b'b';
+        fs::write(&jar, &jar_bytes).unwrap();
+        assert_checksum_error(resolve(), &coordinate, &jar, "checksum mismatch");
+        jar_bytes[65_536] = b'a';
+        fs::write(&jar, jar_bytes).unwrap();
+
+        for changed in [b"\xff".as_slice(), format!("{POM}\n").as_bytes()] {
+            fs::write(&pom, changed).unwrap();
+            assert_checksum_error(resolve(), &coordinate, &pom, "checksum mismatch");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_regular_or_unreadable_checksum_sidecar() {
+        let (root, repo) = temp_repo();
+        let coordinate = parse_coordinate("fixture:sidecar:1").unwrap();
+        write_pom(
+            &repo,
+            "fixture:sidecar:1",
+            "<project><groupId>fixture</groupId><artifactId>sidecar</artifactId><version>1</version></project>",
+            true,
+        );
+        let jar = repo
+            .join(coordinate.relative_path())
+            .join(coordinate.jar_name());
+        let sidecar = jar.with_extension("jar.sha256");
+        let resolver = MavenResolver::new(vec![repo]);
+        let resolve = || resolver.resolve(std::slice::from_ref(&coordinate));
+
+        fs::create_dir(&sidecar).unwrap();
+        assert_checksum_error(resolve(), &coordinate, &jar, "not a regular file");
+        fs::remove_dir(&sidecar).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let locked = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&sidecar)
+                .unwrap();
+            assert_checksum_error(resolve(), &coordinate, &jar, "checksum sidecar:");
+            drop(locked);
+            fs::remove_file(&sidecar).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing-digest", &sidecar).unwrap();
+            assert_checksum_error(resolve(), &coordinate, &jar, "not a regular file");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn limits_repository_lookup_to_normal_coordinate_segments() {
+        let valid = parse_coordinate("org.example:artifact_name-2:1.0-SNAPSHOT").unwrap();
+        assert_eq!(
+            valid.relative_path(),
+            Path::new("org/example")
+                .join("artifact_name-2")
+                .join("1.0-SNAPSHOT"),
+        );
+        assert_eq!(
+            valid.to_string(),
+            "org.example:artifact_name-2:1.0-SNAPSHOT"
+        );
+
+        let resolver = MavenResolver::new(Vec::new());
+        for (group, artifact, version) in [
+            (".fixture", "artifact", "1"),
+            ("fixture..nested", "artifact", "1"),
+            ("fixture.", "artifact", "1"),
+            ("fixture", "..", "1"),
+            ("fixture", "/artifact", "1"),
+            ("fixture", r"..\artifact", "1"),
+            ("fixture", "C:artifact", "1"),
+            ("fixture", "artifact", r"C:\1"),
+            ("fixture", "artifact", ".. "),
+            ("fixture", "artifact", "1\0"),
+        ] {
+            assert!(Coordinate::new(group, artifact, version).is_err());
+            let coordinate = Coordinate {
+                group: group.to_owned(),
+                artifact: artifact.to_owned(),
+                version: version.to_owned(),
+            };
+            let error = resolver.resolve(&[coordinate]).unwrap_err();
+            assert!(
+                error.message.contains("invalid Maven coordinate"),
+                "{error}"
+            );
+        }
+
+        let (root, repo) = temp_repo();
+        write_pom(
+            &repo,
+            "fixture:child:1",
+            r"<project><parent><groupId>fixture</groupId><artifactId>..\outside</artifactId><version>1</version></parent></project>",
+            false,
+        );
+        let error = MavenResolver::new(vec![repo])
+            .resolve(&[parse_coordinate("fixture:child:1").unwrap()])
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(r"invalid Maven coordinate fixture:..\outside:1"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keeps_first_declared_maven_repository_order() {
+        let project_dir = Path::new("project");
+        let local = project_dir.join("local-maven");
+        let first = "z-中文-}mavenLocal()";
+        let repositories = parse_repositories(
+            r#"
+            def description = "中文 \"mavenLocal() mavenCentral() google() maven {"
+            repositories {
+                maven { url = uri('file://z-中文-}mavenLocal()') }
+                // maven { url = uri("ignored") }
+                mavenLocal()
+                maven { url = uri("a-last") }
+                maven { url = uri('z-中文-}mavenLocal()') }
+                maven { url = uri("local-maven") }
+                mavenLocal()
+            }
+            "#,
+            project_dir,
+            Some(&local),
+        )
+        .unwrap();
+        assert_eq!(
+            repositories,
+            [project_dir.join(first), local, project_dir.join("a-last")]
+        );
+    }
+
+    #[test]
+    fn multibyte_comments_preserve_maven_repository_offsets() {
+        let repositories = parse_repositories(
+            r#"
+            // 块前中文注释 maven { url = uri("ignored-before") }
+            /* 块前注释：中文 */
+            repositories {
+                maven {
+                    /* 块内注释：中文 */
+                    url = uri("correct-repository")
+                }
+            }
+            "#,
+            Path::new("project"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(repositories, [PathBuf::from("project/correct-repository")]);
     }
 
     #[test]
@@ -1288,9 +1631,9 @@ mod tests {
             "<project><groupId>fixture</groupId><artifactId>bom-child</artifactId><version>3</version><packaging>pom</packaging></project>",
             false,
         );
-        let resolved = MavenResolver::new(vec![repo])
-            .resolve(&[parse_coordinate("fixture:child:2").unwrap()])
-            .unwrap();
+        let resolver = MavenResolver::new(vec![repo.clone()]);
+        let child = [parse_coordinate("fixture:child:2").unwrap()];
+        let resolved = resolver.resolve(&child).unwrap();
         assert!(resolved
             .iter()
             .any(|item| item.coordinate.to_string() == "fixture:leaf:9"));
@@ -1300,6 +1643,21 @@ mod tests {
         assert!(resolved
             .iter()
             .any(|item| item.coordinate.to_string() == "fixture:bom-child:3"));
+        for coordinate in ["fixture:parent:1", "fixture:bom:1"] {
+            let coordinate = parse_coordinate(coordinate).unwrap();
+            let pom = repo
+                .join(coordinate.relative_path())
+                .join(coordinate.pom_name());
+            let checksum = pom.with_extension("pom.sha256");
+            fs::write(&checksum, "0".repeat(64)).unwrap();
+            assert_checksum_error(
+                resolver.resolve(&child),
+                &coordinate,
+                &pom,
+                "checksum mismatch",
+            );
+            fs::remove_file(checksum).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1336,18 +1694,56 @@ mod tests {
     }
 
     #[test]
-    fn missing_jar_is_rejected_for_regular_artifacts() {
+    fn stops_at_a_non_regular_pom_in_the_first_repository() {
         let (root, repo) = temp_repo();
+        let fallback = root.join("fallback");
+        let coordinate = parse_coordinate("fixture:pom-file-type:1").unwrap();
         write_pom(
-            &repo,
-            "fixture:missing-jar:1",
-            "<project><groupId>fixture</groupId><artifactId>missing-jar</artifactId><version>1</version></project>",
-            false,
+            &fallback,
+            "fixture:pom-file-type:1",
+            "<project><groupId>fixture</groupId><artifactId>pom-file-type</artifactId><version>1</version></project>",
+            true,
         );
-        let error = MavenResolver::new(vec![repo])
-            .resolve(&[parse_coordinate("fixture:missing-jar:1").unwrap()])
+        let pom = repo
+            .join(coordinate.relative_path())
+            .join(coordinate.pom_name());
+        let fallback_pom = fallback
+            .join(coordinate.relative_path())
+            .join(coordinate.pom_name());
+        let resolver = MavenResolver::new(vec![repo, fallback]);
+        let resolve = || resolver.resolve(std::slice::from_ref(&coordinate));
+        assert_eq!(resolve().unwrap()[0].pom_path, fallback_pom);
+        fs::create_dir_all(&pom).unwrap();
+        let error = resolve().unwrap_err();
+        assert!(
+            error.message.contains(&format!(
+                "{coordinate} at {} is not a regular file",
+                pom.display()
+            )),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_jar_is_rejected_in_the_selected_repository() {
+        let (root, repo) = temp_repo();
+        let fallback = root.join("fallback");
+        let coordinate = parse_coordinate("fixture:missing-jar:1").unwrap();
+        const POM: &str = "<project><groupId>fixture</groupId><artifactId>missing-jar</artifactId><version>1</version></project>";
+        write_pom(&repo, "fixture:missing-jar:1", POM, false);
+        write_pom(&fallback, "fixture:missing-jar:1", POM, true);
+        let jar = repo
+            .join(coordinate.relative_path())
+            .join(coordinate.jar_name());
+        let error = MavenResolver::new(vec![repo, fallback])
+            .resolve(&[coordinate])
             .unwrap_err();
-        assert!(error.message.contains("missing JAR"));
+        assert!(error.message.contains("missing JAR"), "{error}");
+        assert!(
+            error.message.contains(&jar.display().to_string()),
+            "{error}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
