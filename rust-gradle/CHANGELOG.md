@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3 - 2026-12-17
+
+- Validate Java project paths, source trees, and build directories before use.
+- Stage compiled classes, resources, and JARs before publication and restore prior files if a directory publication fails.
+
 ## 0.3.2 - 2026-11-28
 
 - Verify local Maven POM and JAR artifacts with optional `.sha256` sidecars.

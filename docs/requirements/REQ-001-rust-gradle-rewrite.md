@@ -5,7 +5,7 @@
 - 目标仓库：`GregTech-Star-Navigation/gradle`
 - 上游仓库：`gradle/gradle`
 - 实现基线：上游标签 `v9.9.3`，提交 `0dd6ee0b627383856db81ba6635c3fc6718160ce`
-- 当前状态：阶段 0/1 Windows Java 构建基线与阶段 1.5 的离线 Maven 本地依赖子集已完成；网络下载、checksum 与高级兼容能力未完成
+- 当前状态：Windows 已验证 Java 构建基线、离线 Maven 本地解析和 SHA-256 校验、项目路径检查与构建产物发布。网络依赖解析及后续兼容阶段仍在实施。
 
 ## 1. 要做什么
 
@@ -100,6 +100,11 @@ Groovy DSL 与 Kotlin DSL 的完整语义依赖 JVM 语言运行时、Gradle 类
 - 实现 root project/subprojects/included build 的静态发现、项目间 artifact 依赖和跨项目任务图。
 - 冻结 `model` crate 的所有权、生命周期、Provider/Property 和任务输入输出契约；在模型冻结前不承诺稳定的 Rust 原生插件 API。
 
+本轮验收分为两项。计划已独立审查，约定如下。
+
+1. Java 构建与清理先验证项目及生成目录的边界。项目名按路径段校验，实际项目目录必须位于构建根目录内，保护已声明的项目和固定输出目录免受已有链接或重解析点重定向。用临时项目验证拒绝结果和文件保留，运行 Java 构建 smoke 验证正常路径。
+2. 对本地仓库选中的 POM、父 POM、BOM 和 JAR 校验同名 `.sha256` 文件。摘要格式为单个 64 位十六进制字符串，容许外围空白。摘要文件缺失时沿用现有的本地仓库行为。摘要文件无效、不可读或内容不符时，返回带路径的错误。POM 校验与解析使用同一份字节，JAR 摘要通过流式读取计算。用本地 fixture 和 `cargo test --workspace --locked --offline` 验证通过、缺失和失败分支。
+
 ### 阶段 2：基础 DSL 与插件桥
 
 - 通过真实项目行为探针统计高频 API 调用面，冻结 Groovy/Kotlin DSL 的第一版清单、忽略项白名单和不支持诊断；不要把“声明式子集”作为无界承诺。
@@ -147,12 +152,14 @@ Groovy DSL 与 Kotlin DSL 的完整语义依赖 JVM 语言运行时、Gradle 类
 | --- | --- | --- | --- | --- |
 | 1 | `git remote -v && git show -s --format=%H rust-gradle-v9.9.3` | `origin=GregTech-Star-Navigation/gradle`；`upstream=gradle/gradle`；基线 `0dd6ee0b627...` | 2026-11-27 | 已完成 |
 | 2 | `git show --stat 66f9aefc196` | 独立 `rust-gradle/` workspace，4 个 crate、README、fixture 和 smoke 脚本已合并；上游 Gradle 源码未改动 | 2026-11-28 | 已完成 |
-| 3 | `cargo fmt --manifest-path rust-gradle/Cargo.toml --all -- --check && cargo test --manifest-path rust-gradle/Cargo.toml --workspace -- --test-threads=1` | 格式检查通过；CLI 3、engine 4、JVM 3、model 2，共 12 个单元测试通过，doc tests 全部通过 | 2026-11-28 | Windows 已完成，跨平台未验证 |
-| 4 | `bash rust-gradle/tests/smoke.sh` | 输出 `:compileJava`、`:processResources`、`:classes`、`:jar`、`:build`、`:clean`；`gradle-rs smoke: ok`；生成 Java class 与含资源 JAR | 2026-11-28 | Windows/JDK 25 已完成 |
-| 5 | PowerShell JDK 矩阵：JDK 8/17/21/25 各执行 `gradle-rs build` | `javac 1.8.0_504`、`17.0.20.1`、`21.0.12.1`、`25.0.4.1` 均输出 `RESULT=ok`；每组 JAR 含 `demo/Hello.class`、`message.txt` | 2026-11-28 | Windows 已完成，跨平台未验证 |
-| 6 | `CARGO_TARGET_DIR=D:/dev/target/regradle-maven-deps-final2 cargo test --manifest-path rust-gradle/Cargo.toml --workspace` | CLI 3、engine 4、JVM 3、Maven 8、model 2 个单元测试通过，doc tests 全部通过；离线 Maven 坐标、POM 继承、BOM、传递依赖和非编译依赖过滤已验证，网络下载与 checksum 未实现 | 2026-11-28 | Windows 已完成离线子集，网络下载/checksum 未完成 |
-| 7 | `CARGO_TARGET_DIR=D:/dev/target/regradle-maven-deps-smoke-final bash rust-gradle/tests/smoke.sh` | 输出 root 与 `:api`/`:app` 的编译、资源、classes、jar、build 顺序，并生成 `app -> :api` 项目 JAR classpath 与本地 Maven helper JAR；最终输出 `gradle-rs smoke: ok` | 2026-11-28 | Windows/JDK 25 已完成基础多项目 artifact 依赖 |
-| 8 | Groovy/Kotlin DSL fixture | 当前只做受限静态声明解析；尚未完成与 Gradle 9.9.3 的两种 DSL 行为等价验证 | 2026-11-28 | 未完成 |
+| 3 | 在 `rust-gradle` 执行 `cargo fmt --all -- --check` 和 `cargo test --workspace --locked --offline` | 0.3.3 格式检查通过。CLI 3、引擎 6、输出边界 11、JVM 3、Maven 14、模型 2，共 39 项通过，文档测试通过 | 2026-12-17 | Windows 已验证，Linux/macOS 待验证 |
+| 4 | `bash rust-gradle/tests/smoke.sh`，指定 Rust 1.100 和 Zulu JDK 25 | `gradle-rs smoke: ok`。验证 `:compileJava`、`:processResources`、`:classes`、`:jar`、`:build`、`:clean`，以及 class 文件和带资源的 JAR | 2026-12-17 | Windows/JDK 25 已验证 |
+| 4 补充 | `cargo test -p gradle-rs-engine --locked --offline`（包含在第 3 项） | 已有链接、Windows junction 和重叠项目目录被拒绝。模拟文件占用，验证 JAR 发布失败与目录发布中途失败均保留旧文件 | 2026-12-17 | Windows 已验证 |
+| 5 | PowerShell 分别设置 `JAVA_HOME`，在最小项目副本执行 `gradle-rs build` 和 `jar tf` | `javac 1.8.0_504`、`17.0.20.1`、`21.0.12.1`、`25.0.4.1` 均输出 `RESULT=ok`。四组 JAR 均含 `demo/Hello.class` 和 `message.txt` | 2026-12-17 | Windows 多 JDK 编译已验证，脚本声明的工具链选择待实现 |
+| 6 | `cargo test --workspace --locked --offline` | Maven 14 项通过，覆盖本地坐标、POM 继承、BOM、传递依赖、依赖范围过滤，以及 POM 和 JAR 的可选 SHA-256 校验 | 2026-12-17 | 离线子集已验证，网络下载待实现 |
+| 7 | `bash rust-gradle/tests/smoke.sh` | `:app:build` 先构建 `:api:jar`，使用项目 JAR 和本地 Maven helper JAR 生成 `fixture/app/App.class`，输出 `gradle-rs smoke: ok` | 2026-12-17 | Windows/JDK 25 已验证基础多项目依赖 |
+| 8 | `gradle --offline --console=plain -p <fixture> <task>` 与 `gradle-rs --project-dir <fixture> <task>`（Windows/JDK 25，同样例的独立副本） | Gradle 9.9.3 与 `gradle-rs 0.3.1` 的 Groovy DSL `build`、Kotlin DSL `build` 和离线 Maven `:app:build` 均退出 0。`jar tf` 确认两个单项目含 `demo/Hello.class`、`message.txt`，多项目含 `fixture/app/App.class`。Gradle 的 `build` 另有 `assemble`、测试和 `check` 任务。重复构建时 Gradle 标记编译、资源与打包为 `UP-TO-DATE`，Rust 版继续执行三个任务 | 2026-11-28 | 关键产物已对照，任务和 DSL 兼容性未完成 |
+| 8 补充 | `javap -p -c -s`、`javap -p -c -l`、`clean --dry-run`、`:clean --dry-run` | 三个样例类的方法签名和指令反汇编一致。Gradle 生成局部变量表，Rust 版缺少该调试信息。多项目执行 `clean --dry-run` 时 Gradle 选中根项目、`:api` 和 `:app`，Rust 版只选中根项目。两者执行 `:clean --dry-run` 都只选中根项目 | 2026-11-28 | 已记录差异 |
 | 9 | 插件/API fixture | 当前没有 JVM 插件桥或稳定 Rust 原生插件 API；动态 DSL 会返回带文件行号的 unsupported 诊断 | 2026-11-28 | 未完成 |
 | 10 | 阶段清单核对 | 输入/输出快照已记录；增量、并行、Daemon、Build Cache、Configuration Cache、Wrapper、Composite Build、测试/发布仍待实现 | 2026-11-28 | 部分完成 |
 | 11 | 本表命令与输出 | 所有已标记完成的条目都有实际命令和输出；未实现项明确保留未完成状态 | 2026-11-28 | 已完成 |

@@ -26,7 +26,7 @@ gradle-rs build --dry-run --project-dir path/to/project
 gradle-rs clean --project-dir path/to/project
 ```
 
-The current baseline statically reads `settings.gradle(.kts)` and a restricted Java build declaration. It supports project discovery, the built-in Java task graph, external `javac`/`jar` execution, resources, JAR output, clean, offline Maven dependencies from local repositories, and included-project JAR classpaths.
+The current baseline statically reads `settings.gradle(.kts)` and a restricted Java build declaration. It supports project discovery, the built-in Java task graph, external `javac`/`jar` execution, resources, JAR output, clean, offline Maven dependencies from local repositories, and included-project JAR classpaths. Project roots, source trees, generated outputs, and published artifacts reject symbolic links and Windows reparse points.
 
 Implemented: single-project Java builds, included projects, `rootProject.name`, `include`, Java plugin detection, source/target compatibility forwarding, JDK version parsing, offline Maven coordinates and transitive POM dependencies, project dependency task edges, stable command diagnostics, dry-run task plans, and input/output snapshots.
 

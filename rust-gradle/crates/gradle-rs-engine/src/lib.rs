@@ -1,9 +1,15 @@
+mod paths;
+
 use gradle_rs_jvm::{compile_java, create_jar, detect_jdk, JdkInstallation};
 use gradle_rs_maven::{
     parse_dependencies, parse_project_dependencies, parse_repositories, Coordinate, MavenResolver,
 };
 use gradle_rs_model::{
     BuildModel, FileSnapshot, ProjectModel, ResolvedDependency, TaskAction, TaskModel, TaskSnapshot,
+};
+use paths::{
+    checked_path, create_dir, output_files, path_io, project_root, publish_file,
+    valid_project_name, Kind, Stage,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,12 +50,7 @@ pub fn discover_build_with_maven_repo(
     project_dir: impl AsRef<Path>,
     maven_repo: Option<&Path>,
 ) -> Result<BuildModel, BuildError> {
-    let root_dir = fs::canonicalize(project_dir.as_ref()).map_err(|error| {
-        BuildError::new(format!(
-            "project directory {}: {error}",
-            project_dir.as_ref().display()
-        ))
-    })?;
+    let root_dir = project_root(project_dir.as_ref())?;
     let settings = find_settings(&root_dir)?;
     let settings_text = fs::read_to_string(&settings)
         .map_err(|error| BuildError::new(format!("read {}: {error}", settings.display())))?;
@@ -63,6 +64,7 @@ pub fn discover_build_with_maven_repo(
             .to_owned()
     });
     let mut projects = BTreeMap::new();
+    let mut project_dirs = BTreeSet::from([root_dir.clone()]);
     let root_script = find_build_script(&root_dir)?;
     let root_config = root_script
         .as_ref()
@@ -73,12 +75,18 @@ pub fn discover_build_with_maven_repo(
     install_builtin_tasks(&mut root, &settings_model.includes);
     projects.insert(":".to_owned(), root);
 
-    for include in settings_model.includes {
-        let path = normalize_project_path(&include);
-        let dir = root_dir.join(project_dir_from_path(&path));
-        if !dir.is_dir() {
-            return Err(BuildError::new(format!(
+    for path in settings_model.includes {
+        let relative: PathBuf = path[1..].split(':').collect();
+        let candidate = root_dir.join(relative);
+        let dir = checked_path(&root_dir, &candidate, Kind::Directory)?.ok_or_else(|| {
+            BuildError::new(format!(
                 "included project {path} directory does not exist: {}",
+                candidate.display()
+            ))
+        })?;
+        if !project_dirs.insert(dir.clone()) {
+            return Err(BuildError::new(format!(
+                "included project {path} shares a project directory: {}",
                 dir.display()
             )));
         }
@@ -87,12 +95,8 @@ pub fn discover_build_with_maven_repo(
             .as_ref()
             .map(|file| parse_build_script(file, maven_repo))
             .transpose()?;
-        let name = dir
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("project")
-            .to_owned();
-        let mut project = ProjectModel::new(path.clone(), name, dir);
+        let name = path.rsplit(':').next().expect("included project name");
+        let mut project = ProjectModel::new(path.clone(), name.to_owned(), dir);
         apply_build_config(&mut project, config.as_ref())?;
         install_builtin_tasks(&mut project, &[]);
         projects.insert(path, project);
@@ -164,15 +168,13 @@ pub fn execute(
                 task.name, project.path
             )));
         }
-        if matches!(task.action, TaskAction::CompileJava | TaskAction::Jar) && jdk.is_none() {
-            jdk = Some(detect_jdk(None).map_err(BuildError::new)?);
-        }
+        let build_dir = project_build_dir(build, project)?;
         let classpath = if task.action == TaskAction::CompileJava {
             classpath_for_project(build, &project_path)?
         } else {
             Vec::new()
         };
-        let snapshot = execute_task(project, task, jdk.as_ref(), &classpath)?;
+        let snapshot = execute_task(project, task, &build_dir, &mut jdk, &classpath)?;
         report.snapshots.push(snapshot);
     }
     Ok(report)
@@ -207,23 +209,26 @@ struct BuildConfig {
 }
 
 fn find_settings(root_dir: &Path) -> Result<PathBuf, BuildError> {
-    ["settings.gradle.kts", "settings.gradle"]
-        .iter()
-        .map(|name| root_dir.join(name))
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            BuildError::new(format!(
-                "no settings.gradle or settings.gradle.kts in {}",
-                root_dir.display()
-            ))
-        })
+    for name in ["settings.gradle.kts", "settings.gradle"] {
+        let path = root_dir.join(name);
+        if let Some(path) = checked_path(root_dir, &path, Kind::File)? {
+            return Ok(path);
+        }
+    }
+    Err(BuildError::new(format!(
+        "no settings.gradle or settings.gradle.kts in {}",
+        root_dir.display()
+    )))
 }
 
 fn find_build_script(dir: &Path) -> Result<Option<PathBuf>, BuildError> {
-    Ok(["build.gradle.kts", "build.gradle"]
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|path| path.is_file()))
+    for name in ["build.gradle.kts", "build.gradle"] {
+        let path = dir.join(name);
+        if let Some(path) = checked_path(dir, &path, Kind::File)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_settings(text: &str, file: &Path) -> Result<SettingsModel, BuildError> {
@@ -233,21 +238,25 @@ fn parse_settings(text: &str, file: &Path) -> Result<SettingsModel, BuildError> 
         if line.is_empty() || line == "{" || line == "}" {
             continue;
         }
-        if let Some(value) = assignment_value(line, "rootProject.name") {
-            model.root_name =
-                Some(unquote(value).ok_or_else(|| unsupported(file, line_number + 1, line))?);
+        if line.starts_with("rootProject.name") {
+            let name = assignment_value(line, "rootProject.name")
+                .and_then(unquote)
+                .ok_or_else(|| unsupported(file, line_number + 1, line))?;
+            if !valid_project_name(&name) {
+                return Err(invalid_project_name(file, line_number + 1, &name));
+            }
+            model.root_name = Some(name);
             continue;
         }
-        if line.starts_with("include") {
-            let values = quoted_values(line);
-            if values.is_empty() {
-                return Err(unsupported(file, line_number + 1, line));
-            }
+        if let Some(arguments) = line.strip_prefix("include") {
+            let values = include_values(arguments)
+                .ok_or_else(|| unsupported(file, line_number + 1, line))?;
             for value in values {
-                let value = normalize_project_path(&value);
-                if value != ":" {
-                    model.includes.push(value);
+                let path = value.strip_prefix(':').unwrap_or(&value);
+                if !path.split(':').all(valid_project_name) {
+                    return Err(invalid_project_name(file, line_number + 1, &value));
                 }
+                model.includes.push(format!(":{path}"));
             }
             continue;
         }
@@ -386,9 +395,7 @@ fn install_builtin_tasks(project: &mut ProjectModel, includes: &[String]) {
     project.add_task(TaskModel::new("clean", TaskAction::Clean));
     let mut compile_java = TaskModel::new("compileJava", TaskAction::CompileJava);
     for dependency in &project.project_dependencies {
-        compile_java
-            .dependencies
-            .push(format!("{}:jar", normalize_project_path(dependency)));
+        compile_java.dependencies.push(format!("{dependency}:jar"));
     }
     project.add_task(compile_java);
     project.add_task(TaskModel::new(
@@ -402,8 +409,7 @@ fn install_builtin_tasks(project: &mut ProjectModel, includes: &[String]) {
     project.add_task(TaskModel::new("jar", TaskAction::Jar).depends_on(&["classes"]));
     let mut build = TaskModel::new("build", TaskAction::Noop).depends_on(&["jar"]);
     for include in includes {
-        let path = format!("{}:build", normalize_project_path(include));
-        build.dependencies.push(path);
+        build.dependencies.push(format!("{include}:build"));
     }
     project.add_task(build);
 }
@@ -486,13 +492,6 @@ fn normalize_project_path(path: &str) -> String {
     }
 }
 
-fn project_dir_from_path(path: &str) -> PathBuf {
-    normalize_project_path(path)
-        .trim_start_matches(':')
-        .replace(':', "/")
-        .into()
-}
-
 fn classpath_for_project(
     build: &BuildModel,
     project_path: &str,
@@ -526,10 +525,7 @@ fn collect_project_classpath(
         let dependency_project = build
             .project(&normalize_project_path(dependency))
             .ok_or_else(|| BuildError::new(format!("unknown project dependency {dependency}")))?;
-        let jar = dependency_project
-            .dir
-            .join("build/libs")
-            .join(format!("{}.jar", dependency_project.name));
+        let jar = jar_path(dependency_project)?;
         if !paths.contains(&jar) {
             paths.push(jar);
         }
@@ -537,75 +533,141 @@ fn collect_project_classpath(
     Ok(())
 }
 
+fn project_build_dir(build: &BuildModel, project: &ProjectModel) -> Result<PathBuf, BuildError> {
+    if project_root(&build.root_dir)? != build.root_dir {
+        return Err(BuildError::new(format!(
+            "project root changed: {}",
+            build.root_dir.display()
+        )));
+    }
+    let actual = checked_path(&build.root_dir, &project.dir, Kind::Directory)?;
+    if actual.as_deref() != Some(project.dir.as_path()) {
+        return Err(BuildError::new(format!(
+            "project directory changed: {}",
+            project.dir.display()
+        )));
+    }
+    let dir = project.dir.join("build");
+    let actual = checked_path(&project.dir, &dir, Kind::Directory)?;
+    let actual = actual.as_deref().unwrap_or(&dir);
+    if let Some(other) = build
+        .projects
+        .values()
+        .find(|other| other.path != project.path && other.dir.starts_with(actual))
+    {
+        return Err(BuildError::new(format!(
+            "build directory {} overlaps declared project {} at {}",
+            dir.display(),
+            other.path,
+            other.dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+fn jar_path(project: &ProjectModel) -> Result<PathBuf, BuildError> {
+    if !valid_project_name(&project.name) {
+        return Err(BuildError::new(format!(
+            "invalid project name {:?}",
+            project.name
+        )));
+    }
+    Ok(project
+        .dir
+        .join("build/libs")
+        .join(format!("{}.jar", project.name)))
+}
+
+fn toolchain(jdk: &mut Option<JdkInstallation>) -> Result<&JdkInstallation, BuildError> {
+    if jdk.is_none() {
+        *jdk = Some(detect_jdk(None).map_err(BuildError::new)?);
+    }
+    Ok(jdk.as_ref().expect("JDK initialized"))
+}
+
 fn execute_task(
     project: &ProjectModel,
     task: &TaskModel,
-    jdk: Option<&JdkInstallation>,
+    build_dir: &Path,
+    jdk: &mut Option<JdkInstallation>,
     classpath: &[PathBuf],
 ) -> Result<TaskSnapshot, BuildError> {
-    let build_dir = project.dir.join("build");
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     match task.action {
         TaskAction::Clean => {
-            if build_dir.exists() {
-                fs::remove_dir_all(&build_dir).map_err(|error| {
-                    BuildError::new(format!("clean {}: {error}", build_dir.display()))
-                })?;
+            output_files(&project.dir, build_dir)?;
+            if build_dir.is_dir() {
+                fs::remove_dir_all(build_dir)
+                    .map_err(|error| path_io("clean", build_dir, error))?;
             }
         }
         TaskAction::CompileJava => {
+            let output_dir = build_dir.join("classes/java/main");
+            output_files(&project.dir, &output_dir)?;
             let source_dir = project.dir.join("src/main/java");
-            let sources = collect_files(&source_dir)?
+            let sources = output_files(&project.dir, &source_dir)?
                 .into_iter()
                 .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("java"))
                 .collect::<Vec<_>>();
             inputs = snapshots(&sources)?;
             inputs.extend(snapshots(classpath)?);
-            let output_dir = build_dir.join("classes/java/main");
-            let jdk =
-                jdk.ok_or_else(|| BuildError::new("Java toolchain required for compileJava"))?;
+            let jdk = toolchain(jdk)?;
+            let stage = Stage::new(
+                &project.dir,
+                output_dir.parent().expect("javac output parent"),
+            )?;
             let result = compile_java(
                 jdk,
                 &sources,
-                &output_dir,
+                stage.path(),
                 classpath,
                 None,
                 project.source_compatibility.as_deref(),
                 project.target_compatibility.as_deref(),
             )?;
             ensure_success("javac", &result.code, &result.stdout, &result.stderr)?;
-            outputs = snapshots(&collect_files(&output_dir)?)?;
+            stage.publish_tree(&project.dir, &output_dir)?;
+            outputs = snapshots(&output_files(&project.dir, &output_dir)?)?;
         }
         TaskAction::ProcessResources => {
             let source_dir = project.dir.join("src/main/resources");
             let output_dir = build_dir.join("resources/main");
-            let files = collect_files(&source_dir)?;
+            output_files(&project.dir, &output_dir)?;
+            let files = output_files(&project.dir, &source_dir)?;
             inputs = snapshots(&files)?;
-            for file in &files {
-                let relative = file.strip_prefix(&source_dir).map_err(|error| {
-                    BuildError::new(format!("resource path {}: {error}", file.display()))
-                })?;
-                let destination = output_dir.join(relative);
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent).map_err(|error| {
-                        BuildError::new(format!("create resources {}: {error}", parent.display()))
+            if !files.is_empty() {
+                let stage = Stage::new(
+                    &project.dir,
+                    output_dir.parent().expect("resource output parent"),
+                )?;
+                for file in &files {
+                    let relative = file.strip_prefix(&source_dir).map_err(|error| {
+                        BuildError::new(format!("resource path {}: {error}", file.display()))
                     })?;
+                    let staged = stage.path().join(relative);
+                    create_dir(staged.parent().expect("staged resource parent"))?;
+                    fs::copy(file, &staged)
+                        .map_err(|error| path_io("copy resource", file, error))?;
                 }
-                fs::copy(file, &destination).map_err(|error| {
-                    BuildError::new(format!("copy resource {}: {error}", file.display()))
-                })?;
+                stage.publish_tree(&project.dir, &output_dir)?;
             }
-            outputs = snapshots(&collect_files(&output_dir)?)?;
+            outputs = snapshots(&output_files(&project.dir, &output_dir)?)?;
         }
         TaskAction::Jar => {
+            let output = jar_path(project)?;
+            checked_path(&project.dir, &output, Kind::File)?;
             let classes_dir = build_dir.join("classes/java/main");
-            let output = build_dir.join("libs").join(format!("{}.jar", project.name));
             let resources_dir = build_dir.join("resources/main");
-            let jdk = jdk.ok_or_else(|| BuildError::new("Java toolchain required for jar"))?;
+            output_files(&project.dir, &classes_dir)?;
+            output_files(&project.dir, &resources_dir)?;
+            let jdk = toolchain(jdk)?;
+            let stage = Stage::new(&project.dir, output.parent().expect("jar output parent"))?;
+            let staged = stage.path().join("archive.jar");
             let result =
-                create_jar(jdk, &classes_dir, &resources_dir, &output).map_err(BuildError::new)?;
+                create_jar(jdk, &classes_dir, &resources_dir, &staged).map_err(BuildError::new)?;
             ensure_success("jar", &result.code, &result.stdout, &result.stderr)?;
+            publish_file(&project.dir, &staged, &output)?;
             outputs = snapshots(&[output])?;
         }
         TaskAction::Noop => {}
@@ -635,36 +697,6 @@ fn ensure_success(
         "{tool} failed with exit code {:?}: {details}",
         code
     )))
-}
-
-fn collect_files(root: &Path) -> Result<Vec<PathBuf>, BuildError> {
-    if !root.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    collect_files_recursively(root, &mut files)?;
-    files.sort();
-    Ok(files)
-}
-
-fn collect_files_recursively(root: &Path, files: &mut Vec<PathBuf>) -> Result<(), BuildError> {
-    for entry in fs::read_dir(root)
-        .map_err(|error| BuildError::new(format!("read {}: {error}", root.display())))?
-    {
-        let entry = entry.map_err(|error| {
-            BuildError::new(format!(
-                "read directory entry in {}: {error}",
-                root.display()
-            ))
-        })?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files_recursively(&path, files)?;
-        } else if path.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 fn snapshots(paths: &[PathBuf]) -> Result<Vec<FileSnapshot>, BuildError> {
@@ -723,32 +755,43 @@ fn normalize_java_version(value: &str) -> Option<String> {
 
 fn unquote(value: &str) -> Option<String> {
     let value = value.trim().trim_end_matches(';').trim();
-    if (value.starts_with('"') && value.ends_with('"'))
-        || (value.starts_with('\'') && value.ends_with('\''))
-    {
-        return Some(value[1..value.len() - 1].to_owned());
+    let quote = value.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
     }
-    None
+    let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!inner.contains(quote)).then(|| inner.to_owned())
 }
 
-fn quoted_values(line: &str) -> Vec<String> {
+fn include_values(arguments: &str) -> Option<Vec<&str>> {
+    let mut remaining = arguments.trim().trim_end_matches(';').trim_end();
+    let parenthesized = remaining.starts_with('(');
+    if parenthesized {
+        remaining = remaining.strip_prefix('(')?.strip_suffix(')')?.trim();
+    }
     let mut values = Vec::new();
-    let mut quote = None;
-    let mut start = 0;
-    for (index, character) in line.char_indices() {
-        match (quote, character) {
-            (None, '\'') | (None, '"') => {
-                quote = Some(character);
-                start = index + character.len_utf8();
-            }
-            (Some(expected), value) if expected == value => {
-                values.push(line[start..index].to_owned());
-                quote = None;
-            }
-            _ => {}
+    loop {
+        let quote = remaining.chars().next()?;
+        if !matches!(quote, '\'' | '"') {
+            return None;
+        }
+        let (value, rest) = remaining[1..].split_once(quote)?;
+        values.push(value);
+        if rest.trim_start().is_empty() {
+            return Some(values);
+        }
+        remaining = rest.trim_start().strip_prefix(',')?.trim_start();
+        if parenthesized && remaining.is_empty() {
+            return Some(values);
         }
     }
-    values
+}
+
+fn invalid_project_name(file: &Path, line: usize, name: &str) -> BuildError {
+    BuildError::new(format!(
+        "invalid project name {name:?} in {}:{line}",
+        file.display()
+    ))
 }
 
 fn is_supported_structural_line(line: &str) -> bool {
